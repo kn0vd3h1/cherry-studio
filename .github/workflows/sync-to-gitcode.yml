@@ -1,330 +1,207 @@
 name: Sync Release to GitCode
-
-on:
+'on':
   release:
-    types: [published]
+    types:
+    - published
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: Release tag (e.g. v1.0.0)
         required: true
       clean:
-        description: 'Clean node_modules before build'
+        description: Clean node_modules before build
         type: boolean
         default: false
-
 permissions:
   contents: read
-
 jobs:
   build-and-sync-to-gitcode:
-    runs-on: [self-hosted, windows-signing]
+    runs-on: windows-latest
     steps:
-      - name: Get tag name
-        id: get-tag
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ github.event.inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${{ github.event.release.tag_name }}" >> $GITHUB_OUTPUT
-          fi
+    - name: Get tag name
+      id: get-tag
+      shell: bash
+      run: "if [ \"${{ github.event_name }}\" = \"workflow_dispatch\" ]; then\n  echo\
+        \ \"tag=${{ github.event.inputs.tag }}\" >> $GITHUB_OUTPUT\nelse\n  echo \"\
+        tag=${{ github.event.release.tag_name }}\" >> $GITHUB_OUTPUT\nfi\n"
+    - name: Check out Git repository
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+        ref: ${{ steps.get-tag.outputs.tag }}
+    - name: Set package.json version
+      shell: bash
+      run: 'TAG="${{ steps.get-tag.outputs.tag }}"
 
-      - name: Check out Git repository
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-          ref: ${{ steps.get-tag.outputs.tag }}
+        VERSION="${TAG#v}"
 
-      - name: Set package.json version
-        shell: bash
-        run: |
-          TAG="${{ steps.get-tag.outputs.tag }}"
-          VERSION="${TAG#v}"
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
+        npm version "$VERSION" --no-git-tag-version --allow-same-version
 
-      - name: Install Node.js
-        uses: actions/setup-node@v6
-        with:
-          node-version-file: '.node-version'
+        '
+    - name: Install Node.js
+      uses: actions/setup-node@v6
+      with:
+        node-version-file: .node-version
+    - name: Install pnpm
+      uses: pnpm/action-setup@v4
+    - name: Clean node_modules
+      if: ${{ github.event.inputs.clean == 'true' }}
+      shell: bash
+      run: rm -rf node_modules
+    - name: Install Dependencies
+      shell: bash
+      run: pnpm install
+    - name: Build Windows with code signing
+      shell: bash
+      run: pnpm build:win
+      env:
+        WIN_SIGN: true
+        CHERRY_CERT_PATH: ${{ secrets.CHERRY_CERT_PATH }}
+        CHERRY_CERT_KEY: ${{ secrets.CHERRY_CERT_KEY }}
+        CHERRY_CERT_CSP: ${{ secrets.CHERRY_CERT_CSP }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        NODE_OPTIONS: --max-old-space-size=8192
+        MAIN_VITE_CHERRYAI_CLIENT_SECRET: ${{ secrets.MAIN_VITE_CHERRYAI_CLIENT_SECRET
+          }}
+        MAIN_VITE_MINERU_API_KEY: ${{ secrets.MAIN_VITE_MINERU_API_KEY }}
+        RENDERER_VITE_AIHUBMIX_SECRET: ${{ secrets.RENDERER_VITE_AIHUBMIX_SECRET }}
+        RENDERER_VITE_PPIO_APP_SECRET: ${{ secrets.RENDERER_VITE_PPIO_APP_SECRET }}
+    - name: List built Windows artifacts
+      shell: bash
+      run: 'echo "Built Windows artifacts:"
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        ls -la dist/*.exe dist/latest*.yml
 
-      - name: Clean node_modules
-        if: ${{ github.event.inputs.clean == 'true' }}
-        shell: bash
-        run: rm -rf node_modules
+        '
+    - name: Download GitHub release assets
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG_NAME: ${{ steps.get-tag.outputs.tag }}
+      run: "echo \"Downloading release assets for $TAG_NAME...\"\nmkdir -p release-assets\n\
+        cd release-assets\n\n# Download all assets from the release\ngh release download\
+        \ \"$TAG_NAME\" \\\n  --repo \"${{ github.repository }}\" \\\n  --pattern\
+        \ \"*\" \\\n  --skip-existing\n\necho \"Downloaded GitHub release assets:\"\
+        \nls -la\n"
+    - name: Replace Windows files with signed versions
+      shell: bash
+      run: "echo \"Replacing Windows files with signed versions...\"\n\n# Verify signed\
+        \ files exist first\nif ! ls dist/*.exe 1>/dev/null 2>&1; then\n  echo \"\
+        ERROR: No signed .exe files found in dist/\"\n  exit 1\nfi\n\n# Remove unsigned\
+        \ Windows files from downloaded assets\nrm -f release-assets/*.exe release-assets/latest.yml\
+        \ 2>/dev/null || true\n\n# Copy signed Windows files with error checking\n\
+        cp dist/*.exe release-assets/ || { echo \"ERROR: Failed to copy .exe files\"\
+        ; exit 1; }\ncp dist/latest.yml release-assets/ || { echo \"ERROR: Failed\
+        \ to copy latest.yml\"; exit 1; }\n\necho \"Final release assets:\"\nls -la\
+        \ release-assets/\n"
+    - name: Get release info
+      id: release-info
+      shell: bash
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        TAG_NAME: ${{ steps.get-tag.outputs.tag }}
+        LANG: C.UTF-8
+        LC_ALL: C.UTF-8
+      run: "# Always use gh cli to avoid special character issues\nRELEASE_NAME=$(gh\
+        \ release view \"$TAG_NAME\" --repo \"${{ github.repository }}\" --json name\
+        \ -q '.name')\n# Use delimiter to safely handle special characters in release\
+        \ name\n{\n  echo 'name<<EOF'\n  echo \"$RELEASE_NAME\"\n  echo 'EOF'\n} >>\
+        \ $GITHUB_OUTPUT\n# Extract releaseNotes from electron-builder.yml (from releaseNotes:\
+        \ | to end of file, remove 4-space indent)\nsed -n '/releaseNotes: |/,$ {\
+        \ /releaseNotes: |/d; s/^    //; p }' electron-builder.yml > release_body.txt\n"
+    - name: Create GitCode release and upload files
+      shell: bash
+      env:
+        GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
+        GITCODE_OWNER: ${{ vars.GITCODE_OWNER }}
+        GITCODE_REPO: ${{ vars.GITCODE_REPO }}
+        GITCODE_API_URL: ${{ vars.GITCODE_API_URL }}
+        TAG_NAME: ${{ steps.get-tag.outputs.tag }}
+        RELEASE_NAME: ${{ steps.release-info.outputs.name }}
+        LANG: C.UTF-8
+        LC_ALL: C.UTF-8
+      run: "# Validate required environment variables\nif [ -z \"$GITCODE_TOKEN\"\
+        \ ]; then\n  echo \"ERROR: GITCODE_TOKEN is not set\"\n  exit 1\nfi\nif [\
+        \ -z \"$GITCODE_OWNER\" ]; then\n  echo \"ERROR: GITCODE_OWNER is not set\"\
+        \n  exit 1\nfi\nif [ -z \"$GITCODE_REPO\" ]; then\n  echo \"ERROR: GITCODE_REPO\
+        \ is not set\"\n  exit 1\nfi\n\nAPI_URL=\"${GITCODE_API_URL:-https://api.gitcode.com/api/v5}\"\
+        \n\necho \"Creating GitCode release...\"\necho \"Tag: $TAG_NAME\"\necho \"\
+        Repo: $GITCODE_OWNER/$GITCODE_REPO\"\n\n# Step 1: Create release\n# Use --rawfile\
+        \ to read body directly from file, avoiding shell variable encoding issues\n\
+        jq -n \\\n  --arg tag \"$TAG_NAME\" \\\n  --arg name \"$RELEASE_NAME\" \\\n\
+        \  --rawfile body release_body.txt \\\n  '{\n    tag_name: $tag,\n    name:\
+        \ $name,\n    body: $body,\n    target_commitish: \"main\"\n  }' > /tmp/release_payload.json\n\
+        \nRELEASE_RESPONSE=$(curl -s -w \"\\n%{http_code}\" -X POST \\\n  --connect-timeout\
+        \ 30 --max-time 60 \\\n  \"${API_URL}/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases\"\
+        \ \\\n  -H \"Content-Type: application/json; charset=utf-8\" \\\n  -H \"Authorization:\
+        \ Bearer ${GITCODE_TOKEN}\" \\\n  --data-binary \"@/tmp/release_payload.json\"\
+        )\n\nHTTP_CODE=$(echo \"$RELEASE_RESPONSE\" | tail -n1)\nRESPONSE_BODY=$(echo\
+        \ \"$RELEASE_RESPONSE\" | sed '$d')\n\nif [ \"$HTTP_CODE\" -ge 200 ] && [\
+        \ \"$HTTP_CODE\" -lt 300 ]; then\n  echo \"Release created successfully\"\n\
+        else\n  echo \"Warning: Release creation returned HTTP $HTTP_CODE\"\n  echo\
+        \ \"$RESPONSE_BODY\"\n  exit 1\nfi\n\n# Step 2: Upload files to release\n\
+        echo \"Uploading files to GitCode release...\"\n\n# Function to upload a single\
+        \ file with retry\nupload_file() {\n  local file=\"$1\"\n  local filename=$(basename\
+        \ \"$file\")\n  local max_retries=3\n  local retry=0\n  local curl_status=0\n\
+        \n  echo \"Uploading: $filename\"\n\n  # URL encode the filename\n  encoded_filename=$(printf\
+        \ '%s' \"$filename\" | jq -sRr @uri)\n\n  while [ $retry -lt $max_retries\
+        \ ]; do\n    # Get upload URL\n    curl_status=0\n    UPLOAD_INFO=$(curl -s\
+        \ --connect-timeout 30 --max-time 60 \\\n      -H \"Authorization: Bearer\
+        \ ${GITCODE_TOKEN}\" \\\n      \"${API_URL}/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases/${TAG_NAME}/upload_url?file_name=${encoded_filename}\"\
+        ) || curl_status=$?\n\n    if [ $curl_status -eq 0 ]; then\n      UPLOAD_URL=$(echo\
+        \ \"$UPLOAD_INFO\" | jq -r '.url // empty')\n\n      if [ -n \"$UPLOAD_URL\"\
+        \ ]; then\n        # Write headers to temp file to avoid shell escaping issues\n\
+        \        echo \"$UPLOAD_INFO\" | jq -r '.headers | to_entries[] | \"header\
+        \ = \\\"\" + .key + \": \" + .value + \"\\\"\"' > /tmp/upload_headers.txt\n\
+        \n        # Upload file using PUT with headers from file\n        curl_status=0\n\
+        \        UPLOAD_RESPONSE=$(curl -s -w \"\\n%{http_code}\" -X PUT \\\n    \
+        \      -K /tmp/upload_headers.txt \\\n          --data-binary \"@${file}\"\
+        \ \\\n          \"$UPLOAD_URL\") || curl_status=$?\n\n        if [ $curl_status\
+        \ -eq 0 ]; then\n          HTTP_CODE=$(echo \"$UPLOAD_RESPONSE\" | tail -n1)\n\
+        \          RESPONSE_BODY=$(echo \"$UPLOAD_RESPONSE\" | sed '$d')\n\n     \
+        \     if [ \"$HTTP_CODE\" -ge 200 ] && [ \"$HTTP_CODE\" -lt 300 ]; then\n\
+        \            echo \"  Uploaded: $filename\"\n            return 0\n      \
+        \    else\n            echo \"  Failed (HTTP $HTTP_CODE), retry $((retry +\
+        \ 1))/$max_retries\"\n            echo \"  Response: $RESPONSE_BODY\"\n  \
+        \        fi\n        else\n          echo \"  Upload request failed (curl\
+        \ exit $curl_status), retry $((retry + 1))/$max_retries\"\n        fi\n  \
+        \    else\n        echo \"  Failed to get upload URL, retry $((retry + 1))/$max_retries\"\
+        \n        echo \"  Response: $UPLOAD_INFO\"\n      fi\n    else\n      echo\
+        \ \"  Failed to get upload URL (curl exit $curl_status), retry $((retry +\
+        \ 1))/$max_retries\"\n      echo \"  Response: $UPLOAD_INFO\"\n    fi\n\n\
+        \    retry=$((retry + 1))\n    [ $retry -lt $max_retries ] && sleep 3\n  done\n\
+        \n  echo \"  Failed: $filename after $max_retries retries\"\n  exit 1\n}\n\
+        \n# Upload non-yml/json files first\nfor file in release-assets/*; do\n  if\
+        \ [ -f \"$file\" ]; then\n    filename=$(basename \"$file\")\n    if [[ !\
+        \ \"$filename\" =~ \\.(yml|yaml|json)$ ]]; then\n      upload_file \"$file\"\
+        \n    fi\n  fi\ndone\n\n# Upload yml/json files last\nfor file in release-assets/*;\
+        \ do\n  if [ -f \"$file\" ]; then\n    filename=$(basename \"$file\")\n  \
+        \  if [[ \"$filename\" =~ \\.(yml|yaml|json)$ ]]; then\n      upload_file\
+        \ \"$file\"\n    fi\n  fi\ndone\n\necho \"GitCode release sync completed!\"\
+        \n"
+    - name: Cleanup temp files
+      if: always()
+      shell: bash
+      run: 'rm -f /tmp/release_payload.json /tmp/upload_headers.txt release_body.txt
 
-      - name: Install Dependencies
-        shell: bash
-        run: pnpm install
+        rm -rf release-assets/
 
-      - name: Build Windows with code signing
-        shell: bash
-        run: pnpm build:win
-        env:
-          WIN_SIGN: true
-          CHERRY_CERT_PATH: ${{ secrets.CHERRY_CERT_PATH }}
-          CHERRY_CERT_KEY: ${{ secrets.CHERRY_CERT_KEY }}
-          CHERRY_CERT_CSP: ${{ secrets.CHERRY_CERT_CSP }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          NODE_OPTIONS: --max-old-space-size=8192
-          MAIN_VITE_CHERRYAI_CLIENT_SECRET: ${{ secrets.MAIN_VITE_CHERRYAI_CLIENT_SECRET }}
-          MAIN_VITE_MINERU_API_KEY: ${{ secrets.MAIN_VITE_MINERU_API_KEY }}
-          RENDERER_VITE_AIHUBMIX_SECRET: ${{ secrets.RENDERER_VITE_AIHUBMIX_SECRET }}
-          RENDERER_VITE_PPIO_APP_SECRET: ${{ secrets.RENDERER_VITE_PPIO_APP_SECRET }}
-
-      - name: List built Windows artifacts
-        shell: bash
-        run: |
-          echo "Built Windows artifacts:"
-          ls -la dist/*.exe dist/latest*.yml
-
-      - name: Download GitHub release assets
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.get-tag.outputs.tag }}
-        run: |
-          echo "Downloading release assets for $TAG_NAME..."
-          mkdir -p release-assets
-          cd release-assets
-
-          # Download all assets from the release
-          gh release download "$TAG_NAME" \
-            --repo "${{ github.repository }}" \
-            --pattern "*" \
-            --skip-existing
-
-          echo "Downloaded GitHub release assets:"
-          ls -la
-
-      - name: Replace Windows files with signed versions
-        shell: bash
-        run: |
-          echo "Replacing Windows files with signed versions..."
-
-          # Verify signed files exist first
-          if ! ls dist/*.exe 1>/dev/null 2>&1; then
-            echo "ERROR: No signed .exe files found in dist/"
-            exit 1
-          fi
-
-          # Remove unsigned Windows files from downloaded assets
-          rm -f release-assets/*.exe release-assets/latest.yml 2>/dev/null || true
-
-          # Copy signed Windows files with error checking
-          cp dist/*.exe release-assets/ || { echo "ERROR: Failed to copy .exe files"; exit 1; }
-          cp dist/latest.yml release-assets/ || { echo "ERROR: Failed to copy latest.yml"; exit 1; }
-
-          echo "Final release assets:"
-          ls -la release-assets/
-
-      - name: Get release info
-        id: release-info
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ steps.get-tag.outputs.tag }}
-          LANG: C.UTF-8
-          LC_ALL: C.UTF-8
-        run: |
-          # Always use gh cli to avoid special character issues
-          RELEASE_NAME=$(gh release view "$TAG_NAME" --repo "${{ github.repository }}" --json name -q '.name')
-          # Use delimiter to safely handle special characters in release name
-          {
-            echo 'name<<EOF'
-            echo "$RELEASE_NAME"
-            echo 'EOF'
-          } >> $GITHUB_OUTPUT
-          # Extract releaseNotes from electron-builder.yml (from releaseNotes: | to end of file, remove 4-space indent)
-          sed -n '/releaseNotes: |/,$ { /releaseNotes: |/d; s/^    //; p }' electron-builder.yml > release_body.txt
-
-      - name: Create GitCode release and upload files
-        shell: bash
-        env:
-          GITCODE_TOKEN: ${{ secrets.GITCODE_TOKEN }}
-          GITCODE_OWNER: ${{ vars.GITCODE_OWNER }}
-          GITCODE_REPO: ${{ vars.GITCODE_REPO }}
-          GITCODE_API_URL: ${{ vars.GITCODE_API_URL }}
-          TAG_NAME: ${{ steps.get-tag.outputs.tag }}
-          RELEASE_NAME: ${{ steps.release-info.outputs.name }}
-          LANG: C.UTF-8
-          LC_ALL: C.UTF-8
-        run: |
-          # Validate required environment variables
-          if [ -z "$GITCODE_TOKEN" ]; then
-            echo "ERROR: GITCODE_TOKEN is not set"
-            exit 1
-          fi
-          if [ -z "$GITCODE_OWNER" ]; then
-            echo "ERROR: GITCODE_OWNER is not set"
-            exit 1
-          fi
-          if [ -z "$GITCODE_REPO" ]; then
-            echo "ERROR: GITCODE_REPO is not set"
-            exit 1
-          fi
-
-          API_URL="${GITCODE_API_URL:-https://api.gitcode.com/api/v5}"
-
-          echo "Creating GitCode release..."
-          echo "Tag: $TAG_NAME"
-          echo "Repo: $GITCODE_OWNER/$GITCODE_REPO"
-
-          # Step 1: Create release
-          # Use --rawfile to read body directly from file, avoiding shell variable encoding issues
-          jq -n \
-            --arg tag "$TAG_NAME" \
-            --arg name "$RELEASE_NAME" \
-            --rawfile body release_body.txt \
-            '{
-              tag_name: $tag,
-              name: $name,
-              body: $body,
-              target_commitish: "main"
-            }' > /tmp/release_payload.json
-
-          RELEASE_RESPONSE=$(curl -s -w "\n%{http_code}" -X POST \
-            --connect-timeout 30 --max-time 60 \
-            "${API_URL}/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases" \
-            -H "Content-Type: application/json; charset=utf-8" \
-            -H "Authorization: Bearer ${GITCODE_TOKEN}" \
-            --data-binary "@/tmp/release_payload.json")
-
-          HTTP_CODE=$(echo "$RELEASE_RESPONSE" | tail -n1)
-          RESPONSE_BODY=$(echo "$RELEASE_RESPONSE" | sed '$d')
-
-          if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-            echo "Release created successfully"
-          else
-            echo "Warning: Release creation returned HTTP $HTTP_CODE"
-            echo "$RESPONSE_BODY"
-            exit 1
-          fi
-
-          # Step 2: Upload files to release
-          echo "Uploading files to GitCode release..."
-
-          # Function to upload a single file with retry
-          upload_file() {
-            local file="$1"
-            local filename=$(basename "$file")
-            local max_retries=3
-            local retry=0
-            local curl_status=0
-
-            echo "Uploading: $filename"
-
-            # URL encode the filename
-            encoded_filename=$(printf '%s' "$filename" | jq -sRr @uri)
-
-            while [ $retry -lt $max_retries ]; do
-              # Get upload URL
-              curl_status=0
-              UPLOAD_INFO=$(curl -s --connect-timeout 30 --max-time 60 \
-                -H "Authorization: Bearer ${GITCODE_TOKEN}" \
-                "${API_URL}/repos/${GITCODE_OWNER}/${GITCODE_REPO}/releases/${TAG_NAME}/upload_url?file_name=${encoded_filename}") || curl_status=$?
-
-              if [ $curl_status -eq 0 ]; then
-                UPLOAD_URL=$(echo "$UPLOAD_INFO" | jq -r '.url // empty')
-
-                if [ -n "$UPLOAD_URL" ]; then
-                  # Write headers to temp file to avoid shell escaping issues
-                  echo "$UPLOAD_INFO" | jq -r '.headers | to_entries[] | "header = \"" + .key + ": " + .value + "\""' > /tmp/upload_headers.txt
-
-                  # Upload file using PUT with headers from file
-                  curl_status=0
-                  UPLOAD_RESPONSE=$(curl -s -w "\n%{http_code}" -X PUT \
-                    -K /tmp/upload_headers.txt \
-                    --data-binary "@${file}" \
-                    "$UPLOAD_URL") || curl_status=$?
-
-                  if [ $curl_status -eq 0 ]; then
-                    HTTP_CODE=$(echo "$UPLOAD_RESPONSE" | tail -n1)
-                    RESPONSE_BODY=$(echo "$UPLOAD_RESPONSE" | sed '$d')
-
-                    if [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; then
-                      echo "  Uploaded: $filename"
-                      return 0
-                    else
-                      echo "  Failed (HTTP $HTTP_CODE), retry $((retry + 1))/$max_retries"
-                      echo "  Response: $RESPONSE_BODY"
-                    fi
-                  else
-                    echo "  Upload request failed (curl exit $curl_status), retry $((retry + 1))/$max_retries"
-                  fi
-                else
-                  echo "  Failed to get upload URL, retry $((retry + 1))/$max_retries"
-                  echo "  Response: $UPLOAD_INFO"
-                fi
-              else
-                echo "  Failed to get upload URL (curl exit $curl_status), retry $((retry + 1))/$max_retries"
-                echo "  Response: $UPLOAD_INFO"
-              fi
-
-              retry=$((retry + 1))
-              [ $retry -lt $max_retries ] && sleep 3
-            done
-
-            echo "  Failed: $filename after $max_retries retries"
-            exit 1
-          }
-
-          # Upload non-yml/json files first
-          for file in release-assets/*; do
-            if [ -f "$file" ]; then
-              filename=$(basename "$file")
-              if [[ ! "$filename" =~ \.(yml|yaml|json)$ ]]; then
-                upload_file "$file"
-              fi
-            fi
-          done
-
-          # Upload yml/json files last
-          for file in release-assets/*; do
-            if [ -f "$file" ]; then
-              filename=$(basename "$file")
-              if [[ "$filename" =~ \.(yml|yaml|json)$ ]]; then
-                upload_file "$file"
-              fi
-            fi
-          done
-
-          echo "GitCode release sync completed!"
-
-      - name: Cleanup temp files
-        if: always()
-        shell: bash
-        run: |
-          rm -f /tmp/release_payload.json /tmp/upload_headers.txt release_body.txt
-          rm -rf release-assets/
-
-      - name: Send failure notification to Feishu
-        if: always() && (failure() || cancelled())
-        shell: bash
-        env:
-          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
-          FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
-          TAG_NAME: ${{ steps.get-tag.outputs.tag }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          JOB_STATUS: ${{ job.status }}
-        run: |
-          # Determine status and color
-          if [ "$JOB_STATUS" = "cancelled" ]; then
-            STATUS_TEXT="已取消"
-            COLOR="orange"
-          else
-            STATUS_TEXT="失败"
-            COLOR="red"
-          fi
-
-          # Build description using printf
-          DESCRIPTION=$(printf "**标签:** %s\n\n**状态:** %s\n\n**工作流:** [查看详情](%s)" "$TAG_NAME" "$STATUS_TEXT" "$RUN_URL")
-
-          # Send notification
-          pnpm tsx scripts/feishu-notify.ts send \
-            -t "GitCode 同步${STATUS_TEXT}" \
-            -d "$DESCRIPTION" \
-            -c "${COLOR}"
+        '
+    - name: Send failure notification to Feishu
+      if: always() && (failure() || cancelled())
+      shell: bash
+      env:
+        FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+        FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
+        TAG_NAME: ${{ steps.get-tag.outputs.tag }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{
+          github.run_id }}
+        JOB_STATUS: ${{ job.status }}
+      run: "# Determine status and color\nif [ \"$JOB_STATUS\" = \"cancelled\" ];\
+        \ then\n  STATUS_TEXT=\"\u5DF2\u53D6\u6D88\"\n  COLOR=\"orange\"\nelse\n \
+        \ STATUS_TEXT=\"\u5931\u8D25\"\n  COLOR=\"red\"\nfi\n\n# Build description\
+        \ using printf\nDESCRIPTION=$(printf \"**\u6807\u7B7E:** %s\\n\\n**\u72B6\u6001\
+        :** %s\\n\\n**\u5DE5\u4F5C\u6D41:** [\u67E5\u770B\u8BE6\u60C5](%s)\" \"$TAG_NAME\"\
+        \ \"$STATUS_TEXT\" \"$RUN_URL\")\n\n# Send notification\npnpm tsx scripts/feishu-notify.ts\
+        \ send \\\n  -t \"GitCode \u540C\u6B65${STATUS_TEXT}\" \\\n  -d \"$DESCRIPTION\"\
+        \ \\\n  -c \"${COLOR}\"\n"
